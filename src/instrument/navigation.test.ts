@@ -6,28 +6,33 @@ import { mkCtx } from "./testutil.js";
 
 let un: (() => void) | undefined;
 afterEach(() => {
+  vi.useRealTimers();
   un?.();
   setRoute(undefined);
   history.replaceState(null, "", "/");
 });
 
 describe("navigation", () => {
-  it("route_change_emits_view_with_previous_route", async () => {
+  it("route_change_emits_view_with_previous_route", () => {
+    vi.useFakeTimers(); // the clock and the frames are the test's: 16 ms a frame
     history.replaceState(null, "", "/home");
     const { c, events } = mkCtx();
     const navs: string[] = [];
     un = installNavigation(c, [(n) => navs.push(`${n.previous}>${n.route}`)]);
     window.dispatchEvent(new Event("pagehide")); // the first view waits for a router adapter otherwise
+    vi.advanceTimersByTime(960); // on /home for 60 frames
     history.pushState(null, "", "/cart");
     expect(events.map((e) => e.type)).toEqual(["view", "nav"]);
     expect(events[1]!.attrs.previous_route).toBe("/home");
     expect(navs).toEqual(["/home>/cart"]);
-    await new Promise((r) => setTimeout(r, 100));
+    vi.advanceTimersToNextFrame();
+    expect(events.filter((e) => e.type === "view")).toHaveLength(1); // not before the paint
+    vi.advanceTimersToNextFrame();
     const v = events.filter((e) => e.type === "view")[1]!;
     expect(v.name).toBe("/cart");
     expect(v.attrs.previous_route).toBe("/home");
-    expect(v.attrs.previous_duration_ms).toBeTypeOf("number");
-    expect(v.value).toBeGreaterThanOrEqual(0);
+    expect(v.attrs.previous_duration_ms).toBe(960);
+    expect(v.value).toBe(32); // the frame after the paint
   });
 
   it("same_url_replace_is_not_a_navigation", () => {
@@ -60,11 +65,14 @@ describe("navigation", () => {
     expect(events[0]!.attrs.url).toBe(`${location.origin}/gallery/contact`);
   });
 
-  it("first_load_view_without_an_adapter_falls_back_to_the_path", async () => {
+  it("first_load_view_without_an_adapter_falls_back_to_the_path", () => {
+    vi.useFakeTimers();
     history.replaceState(null, "", "/about");
     const { c, events } = mkCtx();
     un = installNavigation(c, []);
-    await new Promise((r) => setTimeout(r, 400));
+    vi.advanceTimersByTime(299);
+    expect(events).toHaveLength(0); // still waiting for an adapter
+    vi.advanceTimersByTime(1);
     expect(events.map((e) => e.name)).toEqual(["/about"]);
   });
 

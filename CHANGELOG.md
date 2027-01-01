@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.2
+- Inside a Tauri webview the session id is the native one (`window.__WATCHTOWER_NATIVE__.sessionId`, set by `tauri-plugin-watchtower`), so a JS error and the native crash around it share one session. Without the plugin nothing changes.
+
+## 0.8.1 (2026-12-17)
+- Logger `once` / `throttle` now hold per session, not per page: after consent the keys (names and window ends only) live in sessionStorage `wt.log` (declared in `storage.json`), state gathered before consent is kept in memory and merged in, a new session starts clean, `revokeConsent()` removes the key.
+
+## 0.8.0 (2026-12-17)
+
+- `client.logger(name)`: the Node SDK's logger API. `log.info(msg, attrs)` and `log.info(attrs, msg)` give the same record; an Error passed as the message, the attrs or any top-level attr value becomes OTel `exception.type` / `exception.message` / `exception.stacktrace`, causes as `exception.cause.*` (3 levels), own props like `code` / `status` as `exception.<prop>` (secret-like names dropped). Levels `trace` … `fatal`, `child(attrs)`, `once(key, …)` and `throttle(key, '24h', …)` (first in full, then one record per window with `repeat.count`) per page, `sample(rate, …)` with `sample.rate`. Records carry `logger.name` and go through `log` (consent, exclusions, remote kill switch, `lucida.*` and session stamping unchanged).
+
+- Script build (`wt.min.js`) starts itself from its own tag: `data-publishable-key`, `data-service` (default the hostname), `data-endpoint` (default the script's origin), `data-environment`, and `data-consent="cookiemunch"` (wait for Cookie Munch consent) or `"pending"` (wait for `Watchtower.grantConsent()`). A page needs no code.
+- `window.Watchtower.grantConsent()` / `revokeConsent()` reach the client `init` started (called before `init`, they apply when it runs).
+- Hosted, pinned copies: every release at `https://edge.watchtowerops.net/v<version>/wt.min.js` (immutable, CORS), with its SRI hash at `/v<version>/wt.min.js.sri`; the build writes `dist/wt.min.js.sri`. Use these instead of a third-party CDN.
+
+## 0.7.1 (2026-12-14)
+
+- The source map upload plugins stop at the first quota refusal (HTTP 413 `quota_exceeded`) instead of sending every remaining map.
+
+## 0.7.0 (2026-11-25)
+
+- New `init({ excludePaths })`: pages the SDK must never observe. A list of path patterns (`/alice` exact, `/:username` one segment, a final `*` the rest, e.g. `/l/*`), or `{ paths?, hosts?, match? }` for custom domains (`hosts`, bare hostnames) and a predicate `match(url: URL)`; a throwing predicate excludes. On a client-side navigation into an excluded page (`pushState`, `replaceState`, back/forward, the Next route hook) the client tears down all capture (errors, spans, vitals, replay, resource timing, console and network breadcrumbs), drops every buffered and queued event (memory, offline store, replay chunks, logs, timers) and sends nothing (no unload or visibility flush, no config request); leaving builds a new client on the same session id, re-applying `setUser`/`setAttribute`. A page that loads on an excluded path never starts the client. Calls made while excluded are dropped, not held. See the README for the exact matcher rules.
+- The client uses the `release` of `/v1/rum/config` (the Next.js tunnel adds the server's `WT_RELEASE`) when `init` has no `release` and none is found on the page; an explicit option always wins. Events carry it because the transport starts only after the config answered; log records sent before that carry none.
+- Replay: `handle.stop(true)` discards unsent chunks instead of flushing them (used by the exclusion and by `revokeConsent()`, which no longer flushes replay on the way out).
+- Fix: probe polling stops with the client (its timer was never cleared).
+- README: spans go to `endpoint` without `otlpEndpoint` (since 0.5.8); calls held by `consent: "pending"` replay with their original timestamps.
+
 ## 0.6.2 (2026-11-23)
 
 - The npm package no longer ships source maps (`.map` files and their `sourceMappingURL` comments). They pointed at minified SDK internals and made up most of the download; your own app's source maps are unaffected.

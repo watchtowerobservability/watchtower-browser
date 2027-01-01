@@ -89,6 +89,10 @@ export async function uploadMaps(o: UploadOptions, maps: Array<[string, string]>
           body,
         }),
       );
+      if (res.status === 413 && (await res.text()).includes("quota_exceeded")) { // over the project quota: the rest would be refused too
+        queue.length = 0;
+        throw new Error(`${name}: HTTP 413, project source map quota reached; remaining maps not sent (delete old releases' artifacts)`);
+      }
       if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
       if (o.deleteSourcemapsAfterUpload !== false) await rm(path, { force: true });
     } catch (e) {

@@ -24,7 +24,7 @@ wt.captureError(new Error("x"));
 - PostHog ids are read lazily per batch from `window.posthog` when present; nothing from PostHog is bundled.
 - Core budget: 12 KiB gzipped (`size_budget.test.ts`). Replay is a separate lazy chunk (`replay.js`, shipped in this package).
 - Bundlers (webpack 5, Next, Vite, Rollup) resolve the lazy chunks themselves from static imports; only an explicit `instrumentUrl`, `replay.scriptUrl`, ... or the `wt.min.js` script build loads by URL.
-- Tracing: set `otlpEndpoint` to your gateway's OTLP/HTTP base URL (the key-creation snippet shows it). Without it the SDK creates no spans and `propagateTo` does nothing.
+- Tracing: set `otlpEndpoint` to your gateway's OTLP/HTTP base URL (the key-creation snippet shows it). Since 0.5.8 spans go to `endpoint` when `otlpEndpoint` is unset (older versions created none), and `propagateTo` decides which requests get trace headers; set `otlpEndpoint` to send spans to the gateway instead.
 - Replay: add `replay: { enabled: true }` to `init` and turn it on for the project (`PUT /v1/projects/{prj}/privacy` with `{"replay_enabled": true}`); it is off by default (10% session sampling).
 - Localhost origins: a key may list `http://localhost:*` only after `PATCH /v1/projects/{prj}` with `{"allow_localhost": true}`.
 
@@ -140,6 +140,21 @@ you set on that request). `tracestate` is never sent. A cross-origin target must
 `Access-Control-Allow-Headers: traceparent, baggage` (add `content-type`, `authorization` as your calls need) or the browser blocks the request.
 The SDK's own endpoints are never listed.
 
+### Pages that must never be observed (`excludePaths`)
+
+```ts
+init({ ..., excludePaths: ["/:username", "/l/*"] });
+init({ ..., excludePaths: { paths: ["/:username"], hosts: ["creator.example"], match: (url) => url.searchParams.has("private") } });
+```
+
+On a navigation into an excluded page (`history.pushState` / `replaceState`, back/forward, or the Next hook `useNextRouteTracking`) the client tears down all capture (errors, spans, web vitals, replay, resource timing, console and network breadcrumbs), drops every buffered and queued event (memory, offline store, replay chunks, logs, pending timers), and sends nothing while there: no unload or visibility flush, no config or session request. Leaving builds a new client on the same session id (the user and attributes you set are re-applied). A page that loads on an excluded path never starts the client: no requests. `client.stop()`/`shutdown()` also restore `history`. (`pause()` is unchanged: it stops capture but keeps the instruments and does not drop what is queued.)
+
+Matching: patterns apply to `location.pathname` only; query, fragment and a trailing slash are ignored, case matters, segments are percent-decoded. A pattern should start with `/` (one without gets it added). `/dashboard` is exact; `/:name` matches exactly one non-empty segment (`/:username` matches `/alice`, not `/` or `/alice/x`; it also matches `/dashboard`, so keep your own pages under a prefix such as `/app`); a final `*` matches the rest, including nothing (`/l/*` matches `/l`, `/l/a`, `/l/a/b`). `hosts` are bare hostnames (no port, case-insensitive); every page on them is excluded (custom domains). `match(url: URL)` is an escape hatch; a page is excluded when any of `paths`, `hosts` or `match` says so, and a predicate that throws counts as excluded (fail closed). A bare function is shorthand for `{ match }`. Next.js: see `@watchtowerobservability/next` (`<WatchtowerRUM excludePaths>`) for a multi-tenant example.
+
+### Release
+
+`release` is the option, else `data-release` / `<meta name="wt-release">` / a build-injected global, else the `release` field the server's `/v1/rum/config` answers (the Next.js tunnel adds its runtime `WT_RELEASE`). An explicit option always wins. The client sends nothing until the config answered (2 s at most), so events carry the config's release when they are flushed; log records sent before it arrived carry none.
+
 ### Router adapters and route names
 
 Next app router: `useNextRouteTracking(usePathname(), useParams())` (from `@watchtowerobservability/browser/next`).
@@ -147,6 +162,20 @@ Views, navs and vitals are named by the pattern (`/gallery/:typeId`). The hook r
 router commits, so once it is mounted the first view and each navigation wait for it (at most 300 ms, or until the page
 hides) and then report the pattern; without an adapter the first view is sent after the same 300 ms with the
 normalised path (`/users/:id` for numeric and UUID segments).
+
+## Logger
+
+Same API as the Node SDK:
+
+```ts
+const log = wt.logger("checkout");
+log.info("paid", { orderId });            // or log.info({ orderId }, "paid"): same record
+log.error("upload failed", { err, userId }); // err -> exception.type / message / stacktrace / cause.*
+log.child({ step: "address" }).warn("slow");
+log.once("no-webgl", "warn", "WebGL unavailable");              // once per page
+log.throttle("api-down", "5m", "error", "api unreachable", { status }); // then one record per 5 min with repeat.count
+log.sample(0.01, "debug", "render", { ms });
+```
 
 ## Consent
 
@@ -159,7 +188,7 @@ cmp.onWithdraw(() => wt.revokeConsent()); // stops, drops queued events and logs
 ```
 
 With `consent: "pending"` nothing runs and nothing is sent (no session, no config request) until
-`grantConsent()`. Data calls made meanwhile (`captureError`, `event`, `measure`, `log`, `flag`, `setUser`, `setAttribute`, `setView`) are held in memory, at most 100 (later ones are dropped), and replayed in order on `grantConsent()` with the replay time as their timestamp; `revokeConsent()` drops them, and calls after a revoke are dropped, not held. Nothing is written to storage while pending. `revokeConsent()` also works on a
+`grantConsent()`. Data calls made meanwhile (`captureError`, `event`, `measure`, `log`, `flag`, `setUser`, `setAttribute`, `setView`) are held in memory (not dropped), at most 100 (later ones are dropped), and replayed in order on `grantConsent()` with the timestamp of the original call; `revokeConsent()` drops them, and calls after a revoke are dropped, not held. Nothing is written to storage while pending. `revokeConsent()` also works on a
 client started without `consent`; a later `grantConsent()` starts a new session.
 
 ### Cookie Munch

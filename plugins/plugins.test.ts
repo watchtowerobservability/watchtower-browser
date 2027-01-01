@@ -6,6 +6,12 @@ import { debugIdFor, injectDebugId } from "./debugid.js";
 import { resolveRelease, uploadMaps } from "./upload.js";
 import { watchtower } from "./vite.js";
 
+// `readFile` is the real one, counted: every upload starts with one
+vi.mock("node:fs/promises", async (orig) => {
+  const m = await orig<typeof import("node:fs/promises")>();
+  return { ...m, readFile: vi.fn(m.readFile) };
+});
+
 const ok = (): Promise<Response> => Promise.resolve(new Response("{}", { status: 201 }));
 
 async function mapFile(): Promise<{ dir: string; path: string }> {
@@ -56,6 +62,20 @@ describe("upload", () => {
     vi.unstubAllEnvs();
   });
 
+  it("stops_at_the_first_quota_refusal", async () => {
+    const maps: Array<[string, string]> = [];
+    for (let i = 0; i < 20; i++) maps.push([`m${i}.js.map`, (await mapFile()).path]);
+    let n = 0;
+    const f = vi.fn((url: string) => {
+      if (!String(url).includes("/artifacts")) return Promise.resolve(new Response("{}", { status: 201 }));
+      n++;
+      return Promise.resolve(new Response('{"type":"x/quota_exceeded"}', { status: 413 }));
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await uploadMaps({ api: "https://a", project: "p", apiKey: "k", release: "r", fetch: f as never }, maps);
+    expect(n).toBeLessThanOrEqual(4); // only the requests already in flight
+  });
+
   it("retries_429_and_5xx_with_retry_after_then_succeeds", async () => {
     const { path } = await mapFile();
     let n = 0;
@@ -79,16 +99,27 @@ describe("upload", () => {
 
   it("uploads_with_at_most_4_in_flight", async () => {
     const files = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8, 9].map(mapFile));
-    let cur = 0, max = 0;
+    let cur = 0, max = 0, startedAtFour = -1;
+    let open!: () => void;
+    const four = new Promise<void>((r) => (open = r));
+    vi.mocked(readFile).mockClear();
+    // No request is answered before four are in flight. Every worker starts its first upload (a file read) before any
+    // request goes out, so a fifth worker would show as a fifth read by then.
     const f = vi.fn(async (url: string) => {
       if (!String(url).includes("/artifacts")) return new Response("{}", { status: 201 });
       max = Math.max(max, ++cur);
-      await new Promise((r) => setTimeout(r, 5));
+      if (cur === 4 && startedAtFour < 0) {
+        startedAtFour = vi.mocked(readFile).mock.calls.length;
+        open();
+      }
+      await four;
       cur--;
       return new Response("{}", { status: 201 });
     });
     await uploadMaps({ api: "https://a", project: "p", apiKey: "k", release: "r", fetch: f as never }, files.map((x, i): [string, string] => [`m${i}.map`, x.path]));
+    expect(startedAtFour).toBe(4);
     expect(max).toBe(4);
+    expect(f.mock.calls.filter((c) => String(c[0]).includes("/artifacts"))).toHaveLength(9);
   });
 
   it("delete_sourcemaps_after_upload", async () => {

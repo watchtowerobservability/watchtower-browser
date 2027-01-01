@@ -2,9 +2,9 @@ import { LIMITS, type Attrs } from "./config.js";
 import { nowMs } from "./ids.js";
 import type { OfflineStore } from "./queue.js";
 
-export type LogLevel = "debug" | "log" | "info" | "warn" | "error";
+export type LogLevel = "trace" | "debug" | "log" | "info" | "warn" | "error" | "fatal";
 
-const SEVERITY: Record<LogLevel, number> = { debug: 5, log: 9, info: 9, warn: 13, error: 17 };
+const SEVERITY: Record<LogLevel, number> = { trace: 1, debug: 5, log: 9, info: 9, warn: 13, error: 17, fatal: 21 };
 const MAX_BUFFER = 200;
 const FLUSH_AT = 50;
 const FLUSH_MS = 5000;

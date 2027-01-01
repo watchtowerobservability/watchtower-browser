@@ -26,8 +26,7 @@ describe("offline queue", () => {
     expect(tr.queue.length).toBe(0);
     t = 120_000;
     tr.start(); // a later page load drains the store back into the queue
-    await new Promise((r) => setTimeout(r, 0));
-    expect(tr.queue.length).toBe(2);
+    await vi.waitFor(() => expect(tr.queue.length).toBe(2));
     await tr.flush();
     const sent = JSON.parse(f.mock.calls[1]![1].body as string).events.map((e: RumEventV1) => e.id);
     expect(sent).toEqual(["1", "2"]);

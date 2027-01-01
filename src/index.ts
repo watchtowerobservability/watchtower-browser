@@ -10,6 +10,7 @@ import {
   type WtVital,
 } from "./config.js";
 import { clock, hashUserId, nowMs, rand, uuid } from "./ids.js";
+import { excluder } from "./exclude.js";
 import { lucidaAttrs } from "./lucida.js";
 import { scrubUrl, setUrlScrubbing, stripQuery } from "./scrub.js";
 import { posthogAttrs, registerSession } from "./posthog.js";
@@ -20,15 +21,18 @@ import { fetchRemoteConfig } from "./remote_config.js";
 import type { ReplayHandle } from "./replay/index.js";
 import type { MaskLevel } from "./replay/config.js";
 import { LogShipper, type LogLevel } from "./logs.js";
+import { makeLogger, persistLogState, type Logger, type Level } from "./logger.js";
 import { chunkFailed } from "./chunk-error.js";
 import { deleteOfflineDbs, idbStore } from "./queue.js";
 import { Session } from "./session.js";
 import { Transport, type Envelope } from "./transport.js";
 
 export type { WtErrorEvent, WtVital } from "./config.js";
-export type { RumEventV1, WatchtowerConfig, ReplayConfig, FlagAdapter, StorageConfig } from "./config.js";
+export type { RumEventV1, WatchtowerConfig, ExcludePaths, ReplayConfig, FlagAdapter, StorageConfig } from "./config.js";
 
 export type { Journey };
+export type { Logger, Level } from "./logger.js";
+export { errorAttrs } from "./logger.js";
 export type { Feedback, FeedbackWidgetOptions } from "./feedback.js";
 export { cookieMunchConsent } from "./consent.js"; // on the `wt.min.js` global too
 export { growthBookAdapter, launchDarklyAdapter, openFeatureHook } from "./instrument/flags.js";
@@ -40,7 +44,9 @@ export interface WatchtowerClient {
   journey(name: string): Journey;
   flag(key: string, value: unknown): void;
   /** A log record (level default info) with the session id. */
-  log(message: string, o?: { level?: "debug" | "info" | "warn" | "error"; attrs?: Attrs }): void;
+  log(message: string, o?: { level?: Level; attrs?: Attrs }): void;
+  /** Named logger (`logger.name`), the Node SDK's API: both arg orders, Errors to `exception.*`, child, once, throttle, sample. */
+  logger(name: string): Logger;
   /** Report a view by name, for apps whose routes do not map to URLs. */
   setView(name: string): void;
   /** Stop sending events and logs until `unpause`; the instruments stay installed. */
@@ -91,6 +97,7 @@ const NOOP_CLIENT: WatchtowerClient = {
   journey: () => ({ step: noop, fail: noop }),
   flag: noop,
   log: noop,
+  logger: (name: string) => makeLogger(name, noop),
   setView: noop,
   pause: noop,
   unpause: noop,
@@ -140,47 +147,112 @@ function expose(cfg: WatchtowerConfig, client: WatchtowerClient): void {
   if (typeof window !== "undefined" && typeof Event === "function") window.dispatchEvent(new Event("watchtower:ready"));
 }
 
-type Built = { client: WatchtowerClient; revoke: () => void };
+type Built = { client: WatchtowerClient; revoke: () => void; drop: () => void };
 
 const HELD = new Set<string>(["captureError", "event", "measure", "log", "flag", "setUser", "setAttribute", "setView"]);
 const HELD_MAX = 100;
 
-/** Consent gate: calls go to the running client, or to the no-op one until consent is granted. While consent is
- * "pending" (never granted, not revoked) up to 100 data calls are held in memory, replayed on `grantConsent()` with their original timestamps
- * and dropped on `revokeConsent()`; after a revoke they are dropped, not held. */
+/** Consent and exclusion gate: calls go to the running client, or to the no-op one while consent is not granted or the
+ * page is excluded (`excludePaths`). While consent is "pending" (never granted, not revoked) up to 100 data calls are held
+ * in memory, replayed on `grantConsent()` with their original timestamps and dropped on `revokeConsent()`; after a revoke
+ * they are dropped, not held. An excluded page tears the client down (nothing buffered survives, the session id stays)
+ * and calls made there are dropped; leaving it builds a new client on the same session. */
 function gated(cfg: WatchtowerConfig): WatchtowerClient {
-  let cur: Built | undefined = cfg.consent === "pending" ? undefined : build(cfg);
-  let held: Array<[keyof WatchtowerClient, unknown[], number]> | undefined = cur ? undefined : [];
+  const isExcluded = excluder(cfg.excludePaths);
+  let granted = cfg.consent !== "pending";
+  let excl = isExcluded?.() ?? false;
+  let cur: Built | undefined;
+  let held: Array<[keyof WatchtowerClient, unknown[], number]> | undefined = granted ? undefined : [];
+  let resumed = false; // a client was built before: re-apply the user and attributes it had
+  let user: unknown[] | undefined;
+  const attrs: Record<string, unknown> = {};
   const c = (): WatchtowerClient => cur?.client ?? NOOP_CLIENT;
+  const run = (k: keyof WatchtowerClient, a: unknown[], at?: number): void => {
+    if (at) clock.at = at;
+    safe(() => (cur!.client[k] as (...x: unknown[]) => unknown)(...a), undefined, cfg.debug)();
+    clock.at = 0;
+  };
+  const sync = (replay?: typeof held): void => {
+    if (granted && !excl && !cur) {
+      cur = build(cfg);
+      if (resumed) {
+        if (user) run("setUser", user);
+        for (const [k, v] of Object.entries(attrs)) run("setAttribute", [k, v]);
+      }
+      resumed = true;
+      for (const [k, a, at] of replay ?? []) run(k, a, at);
+    } else if ((!granted || excl) && cur) {
+      cur.drop();
+      cur = undefined;
+    }
+  };
+  sync();
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(NOOP_CLIENT) as Array<keyof WatchtowerClient>) {
     out[k] = (...a: unknown[]) => {
-      if (!cur && held && HELD.has(k)) {
+      if (k === "setUser") user = a;
+      else if (k === "setAttribute") attrs[String(a[0])] = a[1];
+      if (!cur && held && !excl && HELD.has(k)) {
         if (held.length < HELD_MAX) held.push([k, a, Date.now()]);
         return undefined;
       }
       return (c()[k] as (...x: unknown[]) => unknown)(...a);
     };
   }
+  // through `log`, so consent holding, exclusion and remote kill switches apply to logger records too
+  out.logger = (name: string) => makeLogger(String(name), (level, message, attrs) => (out.log as WatchtowerClient["log"])(message, { level, attrs }));
   out.replay = { start: () => c().replay.start(), stop: () => c().replay.stop(), flush: () => c().replay.flush() };
   out.grantConsent = safe(() => {
-    if (cur) return;
-    cur = build(cfg);
-    const q = held ?? [];
+    if (granted) return;
+    granted = true;
+    const q = held;
     held = undefined;
-    for (const [k, a, at] of q) {
-      clock.at = at;
-      safe(() => (cur!.client[k] as (...x: unknown[]) => unknown)(...a), undefined, cfg.debug)();
-    }
-    clock.at = 0;
+    sync(q);
   }, undefined, cfg.debug);
   out.revokeConsent = safe(() => {
     cur?.revoke();
     cur = undefined;
+    granted = false;
     held = undefined;
+    user = undefined;
+    for (const k of Object.keys(attrs)) delete attrs[k];
+    resumed = false;
     new Session().clear();
     deleteOfflineDbs();
   }, undefined, cfg.debug);
+  if (isExcluded) {
+    // history (the app router uses pushState), back/forward, and the Next route hook (`trackRoute`)
+    const recheck = safe(() => {
+      const e = isExcluded();
+      if (e === excl) return;
+      excl = e;
+      if (e && held) held = [];
+      sync();
+    }, undefined, cfg.debug);
+    const h = history;
+    const { pushState, replaceState } = h;
+    const wrap = (f: typeof pushState): typeof pushState =>
+      function (this: History, ...a) {
+        f.apply(this, a);
+        recheck();
+      };
+    const mine = { push: wrap(pushState), replace: wrap(replaceState) };
+    h.pushState = mine.push;
+    h.replaceState = mine.replace;
+    const g = globalThis as Record<symbol, (() => void) | undefined>;
+    const hook = Symbol.for("watchtower.recheck");
+    g[hook] = recheck;
+    window.addEventListener("popstate", recheck);
+    const unhook = (): void => {
+      if (h.pushState === mine.push) h.pushState = pushState;
+      if (h.replaceState === mine.replace) h.replaceState = replaceState;
+      if (g[hook] === recheck) delete g[hook];
+      window.removeEventListener("popstate", recheck);
+    };
+    const { stop, shutdown } = out as { stop: () => void; shutdown: () => Promise<void> };
+    out.stop = () => (unhook(), stop());
+    out.shutdown = () => (unhook(), shutdown());
+  }
   return out as unknown as WatchtowerClient;
 }
 
@@ -206,6 +278,7 @@ function activated(): Promise<boolean> {
 function build(cfg: WatchtowerConfig): Built {
   setUrlScrubbing(cfg.urlScrubbing);
   const session = new Session(undefined, cfg.persistAnonId === true);
+  persistLogState(() => session.id()); // built only once consent is granted
   const attrs: Attrs = syntheticAttrs();
   let remote: RemoteConfig = DEFAULT_REMOTE;
   let userHash: string | undefined;
@@ -276,11 +349,12 @@ function build(cfg: WatchtowerConfig): Built {
   };
 
   // the edge forwards /v1/logs to the gateway, so the RUM endpoint is a working default
-  const logs = new LogShipper(cfg.otlpEndpoint ?? cfg.endpoint, cfg.publishableKey, {
+  const logResource: Attrs = {
     "service.name": cfg.service,
     ...(cfg.release ? { "service.version": cfg.release } : {}),
     ...(cfg.environment ? { "deployment.environment.name": cfg.environment } : {}),
-  }, idbStore<unknown>("wt-offline-logs"));
+  };
+  const logs = new LogShipper(cfg.otlpEndpoint ?? cfg.endpoint, cfg.publishableKey, logResource, idbStore<unknown>("wt-offline-logs"));
   // beforeSend sees the same `action`/`log` shape it always did, so existing scrubbers keep working
   const log = (level: LogLevel, message: string, at: Attrs = {}, span?: { trace_id?: string; span_id?: string }): void => {
     if (stopped || paused || !remote.rum_enabled || remote.browser_logs === false || !session.sampled(rate())) return;
@@ -322,6 +396,11 @@ function build(cfg: WatchtowerConfig): Built {
     return fetchRemoteConfig(cfg.endpoint, cfg.publishableKey);
   }).then((r) => {
     remote = r;
+    if (!cfg.release && r.release) {
+      // the server's release (tunnel `WT_RELEASE`): events are stamped when flushed and the transport starts only now
+      cfg.release = r.release;
+      logResource["service.version"] = r.release;
+    }
     if (revoked) return; // a plain shutdown still starts the transport so it can flush what was queued
     if (cfg.posthog?.register) registerSession(session.id());
     transport.start();
@@ -395,6 +474,7 @@ function build(cfg: WatchtowerConfig): Built {
 
   // Dynamic probes: a lazy chunk, only fetched when `probes.key` is configured.
   let probes: Promise<import("./probes.js").Probes | undefined> | undefined;
+  let probeTimer: ReturnType<typeof setInterval> | undefined;
   const probe = safe((name: string, vars: () => Record<string, unknown>) => {
     if (!cfg.probes) return;
     probes ??= ready
@@ -406,23 +486,25 @@ function build(cfg: WatchtowerConfig): Built {
         });
         const tick = (): void => void p.poll().catch(() => undefined);
         tick();
-        const timer = setInterval(tick, 30_000);
-        (timer as { unref?: () => void }).unref?.();
+        probeTimer = setInterval(tick, 30_000);
+        (probeTimer as { unref?: () => void }).unref?.();
         return p;
       })
       .catch(() => undefined);
     void probes.then((p) => p?.hit(name, vars));
   }, undefined, d);
 
-  const stop = safe(() => {
+  const halt = (drop: boolean): void => {
     stopped = true;
+    clearInterval(probeTimer);
     uninstall?.();
     assist?.stop();
-    void replayReady.then((h) => h?.stop());
+    void replayReady.then((h) => h?.stop(drop));
     document.removeEventListener("visibilitychange", flushHidden);
     window.removeEventListener("pagehide", onHide);
     window.removeEventListener("pageshow", onShow);
-  }, undefined, d);
+  };
+  const stop = safe(() => halt(false), undefined, d);
 
   // User feedback: a lazy chunk, fetched on the first `feedback` or `feedbackWidget` call.
   type FeedbackMod = typeof import("./feedback.js");
@@ -456,6 +538,7 @@ function build(cfg: WatchtowerConfig): Built {
       makeJourney(name, (n, at) => safe(() => emit("journey", n, { attrs: at }), undefined, d)()),
     flag: safe(recordFlag, undefined, d),
     log: safe((message: string, o?: { level?: LogLevel; attrs?: Attrs }) => log(o?.level ?? "info", String(message), o?.attrs), undefined, d),
+    logger: (name: string) => makeLogger(String(name), (level, message, attrs) => log(level, message, attrs)),
     setView: safe((name: string) => {
       const n = String(name).slice(0, 128);
       attrs["view.name"] = n;
@@ -511,14 +594,19 @@ function build(cfg: WatchtowerConfig): Built {
 
   if (cfg.user?.id) userPending = ready.then(() => hashUser(cfg.user?.id));
   cfg.flags?.forEach((a) => a.attach(client.flag));
-  const revoke = (): void => {
+  // drops everything unsent (queued events, logs, replay chunks, offline copies); the session id is kept
+  const drop = safe(() => {
     revoked = true;
-    stop();
+    halt(true);
     transport.discard();
     logs.discard();
+  }, undefined, d);
+  const revoke = (): void => {
+    drop();
     session.clear();
+    persistLogState();
   };
   // the consent-free `/errors` entry steps aside: this client's own handlers take over, its captureError forwards here
   safe(() => (globalThis as { [k: symbol]: { handoff?: (f: (e: unknown) => void) => void } | undefined })[Symbol.for("watchtower.errors")]?.handoff?.((e) => client.captureError(e)), undefined, d)();
-  return { client, revoke };
+  return { client, revoke, drop };
 }

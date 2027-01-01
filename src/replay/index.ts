@@ -31,7 +31,8 @@ export interface ReplayHandle {
   auto(): void;
   /** manual control: record the whole session from now */
   start(): void;
-  stop(): void;
+  /** `drop`: discard unsent chunks instead of flushing them */
+  stop(drop?: boolean): void;
   flush(): Promise<void>;
   /** an error or rage click happened: flush the buffered past and keep recording */
   trigger(): void;
@@ -86,7 +87,7 @@ export function startReplay(d: ReplayDeps): ReplayHandle {
   const onWinError = (): void => handle.trigger();
   const onHide = (): void => chunker?.flushBeacon();
 
-  const stop = (): void => {
+  const stop = (drop = false): void => {
     if (!stopRec && !chunker) return;
     stopRec?.();
     stopRec = undefined;
@@ -96,6 +97,7 @@ export function startReplay(d: ReplayDeps): ReplayHandle {
     window.removeEventListener("click", onClick, true);
     window.removeEventListener("error", onWinError);
     window.removeEventListener("pagehide", onHide);
+    if (drop) chunker?.drop();
     drain = chunker?.flush() ?? drain;
     chunker = undefined;
     ring = undefined;

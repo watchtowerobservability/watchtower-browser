@@ -45,7 +45,20 @@ export interface FlagAdapter {
   attach(record: (key: string, value: unknown) => void): void;
 }
 
+/** Pages the SDK must never observe. A list is `paths`. A page is excluded when its host is in `hosts`, OR its path
+ * matches a `paths` pattern, OR `match(url)` returns true (a throwing predicate counts as a match: fail closed).
+ * Path patterns match `location.pathname` (query and fragment ignored, trailing slash ignored, case-sensitive,
+ * percent-decoded per segment): a pattern must start with `/` (one without gets it prefixed); `/dashboard` is exact;
+ * `/:name` matches exactly one non-empty segment (`/:username` matches `/alice`, not `/alice/x` or `/`);
+ * a final `*` matches the rest, including nothing (`/l/*` matches `/l`, `/l/a` and `/l/a/b`). `hosts` are bare
+ * hostnames (no port, case-insensitive) and exclude every page on them (custom domains). */
+export type ExcludePaths = string[] | ((url: URL) => boolean) | { paths?: string[]; hosts?: string[]; match?: (url: URL) => boolean };
+
 export interface WatchtowerConfig {
+  /** Never observe these pages (see `ExcludePaths`). On a client-side navigation into one the client tears everything
+   * down, dropping every buffered and queued event, and sends nothing (not even unload flushes or config fetches);
+   * leaving resumes the same session. A page that loads on an excluded path never starts the client. */
+  excludePaths?: ExcludePaths;
   publishableKey: string;
   /** edge base URL */
   endpoint: string;
@@ -120,6 +133,8 @@ export interface StorageConfig {
 
 export interface RemoteConfig {
   rum_enabled: boolean;
+  /** the server's release (the tunnel adds its `WT_RELEASE`); used only when `init` has no `release` */
+  release?: string;
   /** the project's switch for browser log records */
   browser_logs?: boolean;
   sample_rate?: number;

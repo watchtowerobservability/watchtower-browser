@@ -61,6 +61,7 @@ describe("storage declaration", () => {
     const names = storageDeclaration.items.map((i) => i.name);
     const src = (f: string) => readFileSync(join("src", f), "utf8");
     expect(src("session.ts")).toContain(`KEY = "${names.find((n) => n === "wt.session")}"`);
+    expect(src("logger.ts")).toContain(`LOG_KEY = "${names.find((n) => n === "wt.log")}"`);
     const idb = [...(src("queue.ts") + src("index.ts")).matchAll(/idbStore<[^>]*>\(("[^"]+")?/g)];
     const dbs = idb.map((m) => m[1]?.replace(/"/g, "") ?? "wt-offline");
     for (const db of dbs) expect(names).toContain(db);
@@ -72,7 +73,7 @@ describe("storage declaration", () => {
     const bad = walk("src")
       .filter((f) => /\.tsx?$/.test(f) && !f.endsWith(".test.ts") && !f.includes("storage-declaration"))
       .filter((f) => /document\.cookie\s*=|\.setItem\(|localStorage\.|indexedDB\.open|caches\.(open|put)/.test(readFileSync(f, "utf8")))
-      .filter((f) => !["src/session.ts", "src/queue.ts", "src/instrument/storage.ts"].includes(f));
+      .filter((f) => !["src/session.ts", "src/logger.ts", "src/queue.ts", "src/instrument/storage.ts"].includes(f));
     expect(bad).toEqual([]);
   });
 });

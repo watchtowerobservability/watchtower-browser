@@ -4,6 +4,18 @@ import { Session } from "./session.js";
 beforeEach(() => sessionStorage.clear());
 
 describe("session", () => {
+  it("adopts_the_session_a_tauri_host_hands_over", () => {
+    (globalThis as Record<string, unknown>).__WATCHTOWER_NATIVE__ = { sessionId: "3f1c2a9e-1111-4222-8333-444455556666" };
+    try {
+      expect(new Session().id()).toBe("3f1c2a9e-1111-4222-8333-444455556666");
+      sessionStorage.clear();
+      (globalThis as Record<string, unknown>).__WATCHTOWER_NATIVE__ = { sessionId: "<script>" };
+      expect(new Session().id()).not.toBe("<script>");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__WATCHTOWER_NATIVE__;
+    }
+  });
+
   it("session_rolls_over_after_30m_idle", () => {
     let t = 1_000_000;
     const s = new Session(() => t);

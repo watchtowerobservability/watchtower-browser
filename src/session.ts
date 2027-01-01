@@ -9,6 +9,12 @@ interface Stored {
   draw: number;
 }
 
+/** A Tauri webview shares its app's session: tauri-plugin-watchtower sets `window.__WATCHTOWER_NATIVE__` before the page runs. */
+function nativeSessionId(): string | undefined {
+  const id = (globalThis as { __WATCHTOWER_NATIVE__?: { sessionId?: unknown } }).__WATCHTOWER_NATIVE__?.sessionId;
+  return typeof id === "string" && /^[\w-]{8,64}$/.test(id) ? id : undefined;
+}
+
 const KEY = "wt.session";
 const ANON_KEY = "wt.anon";
 
@@ -60,7 +66,7 @@ export class Session {
     const t = this.now();
     let s = this.read();
     if (!s || t - s.last > LIMITS.idleMs || t - s.start > LIMITS.maxSessionMs) {
-      s = { id: uuid(), start: t, last: t, draw: rand() };
+      s = { id: nativeSessionId() ?? uuid(), start: t, last: t, draw: rand() };
     } else {
       s = { ...s, last: t };
     }

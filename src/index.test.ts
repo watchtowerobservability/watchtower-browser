@@ -80,6 +80,22 @@ describe("posthog link", () => {
   });
 });
 
+describe("remote release", () => {
+  it("uses_the_config_release_when_init_has_none_and_explicit_wins", async () => {
+    // the transport starts only after the config arrived, so events are stamped with it when flushed
+    const f = stubFetch({ rum_enabled: true, release: "srv-sha", replay: { enabled: false } });
+    const c = init(cfg);
+    c.flag("a", 1);
+    void c.shutdown();
+    expect((await sent(f)).app.release).toBe("srv-sha");
+    const g = stubFetch({ rum_enabled: true, release: "srv-sha", replay: { enabled: false } });
+    const d = init({ ...cfg, release: "mine" });
+    d.flag("a", 1);
+    void d.shutdown();
+    expect((await sent(g)).app.release).toBe("mine");
+  });
+});
+
 describe("default release", () => {
   afterEach(() => {
     document.head.innerHTML = "";
@@ -112,8 +128,7 @@ describe("batching", () => {
   it("batch_flushes_at_50_events", async () => {
     const f = stubFetch();
     const c = init(cfg);
-    await vi.waitFor(() => expect(f.calls.length).toBe(1)); // config fetched, transport started
-    await new Promise((r) => setTimeout(r, 0));
+    await f.started(); // config fetched, transport started
     for (let i = 0; i < 50; i++) c.flag(`k${i}`, i);
     const b = await sent(f);
     expect(b.events).toHaveLength(50);
@@ -121,11 +136,11 @@ describe("batching", () => {
   });
 
   it("unload_uses_sendbeacon", async () => {
-    stubFetch();
+    const f = stubFetch();
     const beacon = vi.fn(() => true);
     vi.stubGlobal("navigator", { ...navigator, userAgent: "t", sendBeacon: beacon });
     const c = init(cfg);
-    await new Promise((r) => setTimeout(r, 20)); // config resolved
+    await f.started(); // config resolved
     c.flag("a", 1);
     window.dispatchEvent(new Event("pagehide"));
     expect(beacon).toHaveBeenCalledOnce();

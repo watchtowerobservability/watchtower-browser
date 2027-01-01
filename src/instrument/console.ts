@@ -1,7 +1,7 @@
 import type { LogLevel } from "../logs.js";
 import type { Ctx, Uninstall } from "./ctx.js";
 
-type Level = LogLevel;
+type Level = Exclude<LogLevel, "fatal">;
 
 const fmt = (a: unknown): string => {
   if (typeof a === "string") return a;

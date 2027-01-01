@@ -10,6 +10,13 @@
       "writtenWhen": "consent"
     },
     {
+      "type": "sessionStorage",
+      "name": "wt.log",
+      "purpose": "Logger once/throttle keys already emitted in this session (key names and window end times, no log content), so once/throttle hold per session across pages",
+      "lifetime": "Cleared when the tab closes; reset when the session rolls over; removed by revokeConsent()",
+      "writtenWhen": "consent"
+    },
+    {
       "type": "localStorage",
       "name": "wt.anon",
       "purpose": "Anonymous id (UUIDv4) that survives sessions",

@@ -25,6 +25,7 @@ const safeDecode = (s: string): string => {
 export function trackRoute(path: string, params?: Params): void {
   try {
     setRoute(templateFromParams(path, params));
+    (globalThis as Record<symbol, (() => void) | undefined>)[Symbol.for("watchtower.recheck")]?.(); // excludePaths
   } catch {
     /* the SDK never throws into the host app */
   }

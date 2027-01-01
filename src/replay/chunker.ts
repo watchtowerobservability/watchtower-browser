@@ -44,6 +44,15 @@ export class Chunker {
     else this.timer ??= setTimeout(() => this.flush(), REPLAY_LIMITS.chunkMs);
   }
 
+  /** Throw away what is pending and refuse more (a page that must never be observed). */
+  drop(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.pending = [];
+    this.rawBytes = 0;
+    this.stopped = true;
+  }
+
   /** Queue what is pending; resolves when the upload queue is drained. */
   flush(): Promise<void> {
     clearTimeout(this.timer);

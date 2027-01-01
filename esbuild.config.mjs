@@ -9,7 +9,7 @@ rmSync("dist", { recursive: true, force: true });
 const common = { entryPoints: ["src/index.ts"], bundle: true, minify: true, target: "es2020", sourcemap: false, define: { ...define, __WT_IIFE__: "false" } };
 await build({ ...common, format: "esm", plugins: [lazyChunks], outfile: "dist/index.js" });
 // iife has no import.meta: lazy chunks resolve next to the script tag that loaded wt.min.js.
-await build({ ...common, format: "iife", plugins: [lazyChunks], banner: { js: "var __wtUrl=(document.currentScript&&document.currentScript.src)||location.href;" }, define: { ...define, __WT_IIFE__: "true", "import.meta.url": "__wtUrl" }, globalName: "Watchtower", outfile: "dist/wt.min.js" });
+await build({ ...common, entryPoints: ["src/script.ts"], format: "iife", plugins: [lazyChunks], banner: { js: "var __wtUrl=(document.currentScript&&document.currentScript.src)||location.href;" }, define: { ...define, __WT_IIFE__: "true", "import.meta.url": "__wtUrl" }, globalName: "Watchtower", outfile: "dist/wt.min.js" });
 // `/lite` entry: init without the replay, assist, feedback and probes chunk references (single-file builds).
 await build({ ...common, entryPoints: ["src/lite.ts"], format: "esm", plugins: [liteChunks, lazyChunks], outfile: "dist/lite.js" });
 // `/beacon` entry: ~1.5 KB RUM beacon (vitals + errors, one sendBeacon), ESM and a script-tag IIFE.
@@ -40,4 +40,7 @@ mkdirSync("dist", { recursive: true });
 writeFileSync("dist/load-url.js", "export const loadUrl = (u) => import(/* webpackIgnore: true */ /* @vite-ignore */ u);\n");
 copyFileSync("src/storage-declaration.json", "dist/storage.json");
 // Last, over the real output, so it cannot drift.
-writeFileSync("dist/manifest.json", JSON.stringify(buildManifest("dist", version), null, 2) + "\n");
+const manifest = buildManifest("dist", version);
+writeFileSync("dist/manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+// SRI for the script tag (`integrity=`), served next to the file by the edge at /v<version>/wt.min.js.sri.
+writeFileSync("dist/wt.min.js.sri", manifest.files.find((f) => f.path === "wt.min.js").integrity + "\n");
